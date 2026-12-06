@@ -24,6 +24,7 @@ import {
 import {
   ApiKeyInputComponent,
   ApprovalPromptComponent,
+  QuestionPromptComponent,
   ChatLogComponent,
   CustomEditor,
   DebugPanelComponent,
@@ -72,6 +73,7 @@ function summarizeToolResult(tool: string, args: Record<string, unknown>, result
       if (typeof parsed.data === 'object') {
         const keys = Object.keys(parsed.data).filter((key) => !key.startsWith('_'));
         if (tool === 'get_financials' || tool === 'get_market_data' || tool === 'stock_screener') {
+          if (keys.length === 0) return 'Done';
           return keys.length === 1 ? 'Called 1 data source' : `Called ${keys.length} data sources`;
         }
         if (tool === 'web_search') {
@@ -130,6 +132,11 @@ function renderEvent(
 
   if (event.type === 'tool_start') {
     const toolStart = event as ToolStartEvent;
+    // ask_user_question has no tool row: the inline widget is its UI, and an
+    // answered block is appended on submit. (matches the no-tool-message design)
+    if (toolStart.tool === 'ask_user_question') {
+      return;
+    }
     const component = chatLog.startTool(display.id, toolStart.tool, toolStart.args);
     if (display.completed && display.endEvent?.type === 'tool_end') {
       const done = display.endEvent as ToolEndEvent;
@@ -168,7 +175,12 @@ function renderEvent(
     chatLog.addMicrocompact(event.cleared, event.tokensSaved);
   }
   if (event.type === 'queue_drain') {
-    chatLog.addQueueDrain(event.messageCount);
+    // Picked up mid-run: the queued text leaves the area below the working
+    // indicator and joins the log as a normal query row.
+    for (const text of event.texts) {
+      chatLog.addQuery(text);
+    }
+    chatLog.resetToolGrouping();
   }
   if (event.type === 'compaction' && event.phase === 'end') {
     chatLog.addCompaction(event.success ?? false, event.preCompactTokens, event.postCompactTokens);
@@ -209,6 +221,12 @@ export async function runCli() {
   let lastRenderedAnswer = false;
   let lastRenderedQueryId: string | null = null;
   const finalizedToolIds = new Set<string>();
+  const appliedToolProgress = new Map<string, string>();
+  let lastPendingApproval: { tool: string; args: Record<string, unknown> } | null = null;
+  let lastPendingQuestion: { questions: unknown[] } | null = null;
+  // Cached so the stateful question overlay survives onChange-driven re-renders
+  // (partial selections, active tab, in-progress text are kept across renders).
+  let activeQuestionPrompt: QuestionPromptComponent | null = null;
 
   agentRunner = new AgentRunnerController(
     { model: modelSelection.model, modelProvider: modelSelection.provider, maxIterations: 10 },
@@ -249,6 +267,20 @@ export async function runCli() {
           }
         }
 
+        // Apply live progress to already-rendered, still-running tools. Guarded
+        // by change-detection so each unique message triggers exactly one update.
+        for (const display of lastItem.events) {
+          if (
+            display.event.type === 'tool_start' &&
+            !display.completed &&
+            display.progressMessage &&
+            appliedToolProgress.get(display.id) !== display.progressMessage
+          ) {
+            appliedToolProgress.set(display.id, display.progressMessage);
+            chatLog.getToolById(display.id)?.setActive(display.progressMessage);
+          }
+        }
+
         // Handle completion
         if (lastItem.answer && !lastRenderedAnswer) {
           chatLog.finalizeAnswer(lastItem.answer);
@@ -273,6 +305,14 @@ export async function runCli() {
 
       workingIndicator.setState(agentRunner.workingState);
       updateView();
+      if (agentRunner.pendingApproval !== lastPendingApproval) {
+        lastPendingApproval = agentRunner.pendingApproval;
+        renderSelectionOverlay();
+      }
+      if (agentRunner.pendingQuestion !== lastPendingQuestion) {
+        lastPendingQuestion = agentRunner.pendingQuestion;
+        renderSelectionOverlay();
+      }
       throttledRender();
     },
   );
@@ -285,16 +325,26 @@ export async function runCli() {
   const hintBar = new HintBarComponent();
   const debugPanel = new DebugPanelComponent(8, true);
   const spacer = new Spacer(1);
+  // Queued messages wait below the working indicator until the agent picks them up.
+  const queuedMessages = new Container();
+  defaultQueue.subscribe(() => {
+    queuedMessages.clear();
+    const queued = defaultQueue.snapshot();
+    if (queued.length > 0) {
+      queuedMessages.addChild(new Spacer(1)); // gap under the working indicator
+    }
+    for (const msg of queued) {
+      queuedMessages.addChild(new Text(theme.muted(`❯ ${msg.text}`), 0, 0));
+    }
+    tui.requestRender();
+  });
 
-  // Build the component tree ONCE — stable structure, no root.clear()
-  root.addChild(intro);
-  root.addChild(chatLog);
-  root.addChild(errorText);
-  root.addChild(workingIndicator);
-  root.addChild(spacer);
-  root.addChild(editor);
-  root.addChild(hintBar);
-  root.addChild(debugPanel);
+  // The main view, top to bottom. Built once here and again by restoreMainView()
+  // after an overlay screen closes, so both must use this one list.
+  const mainViewChildren = [intro, chatLog, errorText, workingIndicator, queuedMessages, spacer, editor, hintBar, debugPanel];
+  for (const child of mainViewChildren) {
+    root.addChild(child);
+  }
   tui.addChild(root);
   initSpinner(tui);
 
@@ -419,7 +469,6 @@ export async function runCli() {
         source: 'cli',
       });
       await inputHistory.saveMessage(query);
-      chatLog.addQueuedMessage(query);
       tui.requestRender();
       return;
     }
@@ -492,7 +541,8 @@ export async function runCli() {
     if (
       !modelSelection.isInSelectionFlow() &&
       !searchSelection.isInSelectionFlow() &&
-      !agentRunner.pendingApproval
+      !agentRunner.pendingApproval &&
+      !agentRunner.pendingQuestion
     ) {
       tui.setFocus(editor);
     }
@@ -521,15 +571,25 @@ export async function runCli() {
    */
   const restoreMainView = () => {
     root.clear();
+    for (const child of mainViewChildren) {
+      root.addChild(child);
+    }
+    updateView();
+  };
+
+  // Render the question widget INLINE: keep the conversation (intro + chatLog)
+  // visible and slot the widget where the input normally sits, instead of
+  // replacing the whole screen via showScreenView.
+  const showQuestionInline = () => {
+    if (!activeQuestionPrompt) return;
+    root.clear();
     root.addChild(intro);
     root.addChild(chatLog);
     root.addChild(errorText);
-    root.addChild(workingIndicator);
     root.addChild(spacer);
-    root.addChild(editor);
-    root.addChild(hintBar);
+    root.addChild(activeQuestionPrompt);
     root.addChild(debugPanel);
-    updateView();
+    tui.setFocus(activeQuestionPrompt);
   };
 
   const renderSelectionOverlay = () => {
@@ -538,8 +598,10 @@ export async function runCli() {
     if (
       state.appState === 'idle' &&
       searchState.appState === 'idle' &&
-      !agentRunner.pendingApproval
+      !agentRunner.pendingApproval &&
+      !agentRunner.pendingQuestion
     ) {
+      activeQuestionPrompt = null;
       restoreMainView();
       tui.requestRender();
       return;
@@ -549,11 +611,37 @@ export async function runCli() {
       const prompt = new ApprovalPromptComponent(
         agentRunner.pendingApproval.tool,
         agentRunner.pendingApproval.args,
+        {
+          command: agentRunner.pendingApproval.command,
+          reason: agentRunner.pendingApproval.decision?.reason,
+          proposedRule: agentRunner.pendingApproval.decision?.proposedRule,
+        },
       );
       prompt.onSelect = (decision: ApprovalDecision) => {
         agentRunner.respondToApproval(decision);
       };
       showScreenView('', '', prompt, undefined, prompt.selector);
+      return;
+    }
+
+    if (agentRunner.pendingQuestion) {
+      if (!activeQuestionPrompt) {
+        activeQuestionPrompt = new QuestionPromptComponent(
+          agentRunner.pendingQuestion.questions,
+          tui,
+        );
+        activeQuestionPrompt.onSubmit = (answers) => {
+          chatLog.addAnsweredQuestions(answers.answers);
+          agentRunner.respondToQuestion(answers);
+        };
+        activeQuestionPrompt.onCancel = () => {
+          agentRunner.respondToQuestion({ answers: [], declined: true });
+        };
+        activeQuestionPrompt.onAbort = () => {
+          agentRunner.cancelExecution();
+        };
+      }
+      showQuestionInline();
       return;
     }
 
@@ -733,6 +821,8 @@ export async function runCli() {
     slashSuggestions = matchCommands(text);
     slashSelectedIndex = 0;
     slashActive = slashSuggestions.length > 0;
+    // No matches (e.g. "/compact focus on X"): let Enter submit the text as typed.
+    editor.slashActive = slashActive;
     updateView();
     tui.requestRender();
   };
@@ -754,6 +844,17 @@ export async function runCli() {
       slashSuggestions = [];
       editor.setText('');
       void handleSlashCommand(selected.name);
+    }
+    updateView();
+    tui.requestRender();
+  };
+
+  editor.onSlashComplete = () => {
+    const selected = slashSuggestions[slashSelectedIndex];
+    slashActive = false;
+    slashSuggestions = [];
+    if (selected) {
+      editor.setText(`/${selected.name} `);
     }
     updateView();
     tui.requestRender();
